@@ -1030,6 +1030,8 @@ describe('feishu event consumer', () => {
   let dir: string
   let controller: AbortController
   let running: Promise<unknown> | undefined
+  /** The stores this suite opened; Windows refuses to remove a directory whose database is still open. */
+  const opened: Store[] = []
   // The fake CLI is a real process, which starts slower while the whole suite runs.
   const until = { timeout: 10_000 }
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'feishu-consumer-')); controller = new AbortController() })
@@ -1037,6 +1039,7 @@ describe('feishu event consumer', () => {
     controller.abort()
     await running
     vi.useRealTimers()
+    for (const store of opened.splice(0)) { try { store.close() } catch { /* already closed by the test */ } }
     rmSync(dir, { recursive: true, force: true })
   })
   /**
@@ -1064,6 +1067,7 @@ describe('feishu event consumer', () => {
   /** The Feishu Source's context, on a fresh Store whose Feishu Source is on, with `cli` as the bot CLI. */
   function consumerSource(path: string, config: Record<string, unknown> = { chats: [] }) {
     const store = new Store(join(dir, 'db.sqlite'))
+    opened.push(store)
     store.saveSettings(SettingsSchema.parse({ sources: { feishu: { enabled: true, config } } }))
     const board = new HealthBoard()
     const sources = new SourceRegistry(() => store.settings(), board)
