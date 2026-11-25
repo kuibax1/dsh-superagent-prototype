@@ -10,7 +10,10 @@ import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
-const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
+/** An absolute path: POSIX requires a leading `/`; Windows also accepts a drive letter (`C:\…` or `C:/…`). */
+const absolute = (description: string) => s.string()
+  .pattern(process.platform === 'win32' ? /^([A-Za-z]:[\\/]?|\/)/ : /^\//)
+  .description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
@@ -60,7 +63,9 @@ export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark
 /** Resolve a command name or absolute path to an executable file, ignoring the worker shim directory. */
 export function executable(name: string, path: string, exclude?: string): string {
   if (name.includes('/') && !isAbsolute(name)) throw new Error(`${name} must be a command name or an absolute path`)
-  const candidates = isAbsolute(name) ? [name] : path.split(delimiter).filter(dir => isAbsolute(dir) && !(exclude && sameDirectory(dir, exclude))).map(dir => join(dir, name))
+  // Windows resolves commands through PATHEXT, so a `NAME.cmd` shim next to a bare `NAME` also counts.
+  const suffixes = process.platform === 'win32' ? ['', '.cmd'] : ['']
+  const candidates = isAbsolute(name) ? [name] : path.split(delimiter).filter(dir => isAbsolute(dir) && !(exclude && sameDirectory(dir, exclude))).flatMap(dir => suffixes.map(suffix => join(dir, name + suffix)))
   for (const candidate of candidates) {
     try { if (statSync(candidate).isFile()) { accessSync(candidate, constants.X_OK); return candidate } }
     catch { /* Not an executable file here; try the next PATH directory. */ }
