@@ -66,7 +66,7 @@ async function written(file: string): Promise<boolean> {
   // A Windows shim carries the marker as a `rem` comment on its second line, after `@echo off`.
   const markers = [MARKER, ...LEGACY_MARKERS]
   return markers.some(marker => head.includes(marker))
-    || markers.some(marker => head.some(line => line.trim() === `rem ${marker.slice(2)}`))
+    || markers.some(marker => head.some(line => line.trim() === `rem ${marker}`))
 }
 async function own(file: string, text: string, mode = 0o644): Promise<void> {
   let foreign = false
@@ -98,7 +98,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     const file = `${name}${ext}`
     const temporary = join(dir, `.${file}.${process.pid}.tmp`)
     await writeFile(temporary, windows
-      ? `@echo off\r\nrem ${MARKER.slice(2)}\r\n${body.replace(/\n/g, '\r\n')}\r\n`
+      ? `@echo off\r\nrem ${MARKER}\r\n${body.replace(/\n/g, '\r\n')}\r\n`
       : `#!/bin/sh\n${MARKER}\n${body}\n`, { mode: 0o755 })
     await rename(temporary, join(dir, file))
     kept.add(file)
