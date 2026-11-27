@@ -74,10 +74,29 @@ export function executable(name: string, path: string, exclude?: string): string
 }
 
 export type Probe = (argv: string[]) => Promise<string>
-/** Run startup checks through DSH's worker subprocess service with worker shims removed from PATH so a `gh` wrapper script reaches the real binary. */
+/**
+ * Run startup checks through DSH's worker subprocess service with worker shims removed from PATH so a `gh` wrapper
+ * script reaches the real binary. POSIX prefixes the command with `env PATH=…`; Windows passes the PATH override
+ * through the child environment instead (there is no `env`, and `cmd` has no equivalent prefix form).
+ */
 export function workerProbe(subprocess: SubprocessRuntime, stateDir: string, cwd: string, signal: AbortSignal): Probe {
   const path = withoutDirectory(process.env.PATH ?? '', workerBin(stateDir))
-  return argv => runAsWorker(subprocess, ['env', `PATH=${path}`, ...argv], cwd, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
+  const timeout = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+  return argv => {
+    if (process.platform !== 'win32') {
+      return runAsWorker(subprocess, ['env', `PATH=${path}`, ...argv], cwd, timeout)
+    }
+    // Windows has no `env`: callers that prefix `env KEY=VALUE …` get their assignments moved into the child
+    // environment (which runAsWorker already supports), and the PATH override rides along unless they set one.
+    if (argv[0] !== 'env') return runAsWorker(subprocess, argv, cwd, timeout, { PATH: path })
+    const env: Record<string, string> = { PATH: path }
+    let index = 1
+    for (; index < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[index]!); index++) {
+      const [key, value] = argv[index]!.split('=', 2)
+      if (key) env[key] = value ?? ''
+    }
+    return runAsWorker(subprocess, argv.slice(index), cwd, timeout, env)
+  }
 }
 
 const GithubUser = z.object({ login: z.string().regex(/^[A-Za-z0-9-]+$/), id: z.number().int().positive() })

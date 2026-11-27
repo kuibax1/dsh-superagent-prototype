@@ -155,9 +155,14 @@ export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[],
 /** Verifies that worker git invocations resolve the deployment's GitHub credential helper. */
 export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 'stateDir'>, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
   const { github, stateDir } = deployment
-  // `-z` separates fields with NUL and never quotes paths.
+  // `-z` separates fields with NUL and never quotes values. Windows git also quotes the `--show-origin` path
+  // (`file:"C:/…"` even for a path with no spaces) where POSIX git writes `file:/…` bare, so the origin is
+  // compared after normalizing quotes and separators; the helper value itself must match byte for byte.
   const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper'], stateDir, AbortSignal.any([signal, AbortSignal.timeout(60_000)])).catch(() => '')).split('\0')
-  if (helpers.join('\0') !== [`file:${workerGitConfig(stateDir)}`, credentialHelper(github.cli), ''].join('\0')) throw new SetupError('gitTooOld')
+  const configPath = workerGitConfig(stateDir)
+  const normalize = (origin: string): string => origin.replace(/^file:"?/, 'file:').replace(/"?$/, '').replaceAll('\\', '/')
+  const originMatched = helpers.some(field => field.startsWith('file:') && normalize(field) === `file:${configPath.replaceAll('\\', '/')}`)
+  if (!(originMatched && helpers.includes(credentialHelper(github.cli)))) throw new SetupError('gitTooOld')
 }
 
 /**
