@@ -94,6 +94,13 @@ export const ExecutorConfigSchema = z.object({
   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),
   blockedCommands: z.array(CommandNameSchema).default([]),
+  /**
+   * Age in days at which the retention pass deletes closed tickets, their threads, and the triggers, dispositions
+   * and decisions of threads with no live ticket. 0 disables the pass, which is the default: the records the pass
+   * deletes include what Mandate revalidation reads on a resume, so an operator opts in after planning their own
+   * archival. Like the rest of the executor block, changing it does not contribute to the Policy version.
+   */
+  retentionDays: z.number().int().min(LIMITS.retentionDays.min).max(LIMITS.retentionDays.max).default(0),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
 export const SettingsSchema = z.object({

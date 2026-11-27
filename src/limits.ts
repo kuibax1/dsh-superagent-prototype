@@ -8,4 +8,6 @@ export const LIMITS = {
   promptMaxChars: { min: 1000, max: 1_000_000 },
   admissionContextMaxPages: { min: 1, max: 100 },
   admissionContextTimeoutMs: { min: 1, max: 90_000 },
+  /** Age in days at which the retention pass may delete closed records. 0 disables the pass. */
+  retentionDays: { min: 0, max: 3650 },
 } as const

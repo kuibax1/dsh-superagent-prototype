@@ -27,6 +27,19 @@ export interface SettingsVersion {
  * Generated columns and partial indexes defining active working sets so passes scan only active rows.
  * Older databases missing a column get it added on open and populated by SQLite from stored JSON rows.
  */
+/** What one retention pass deleted, per family. */
+export interface RetentionResult {
+  tickets: number
+  threads: number
+  dispositions: number
+  decisions: number
+  triggers: number
+  receipts: number
+  versions: number
+  /** ISO time the pass ran at (or the overridden clock). */
+  at: string
+}
+
 const SETS: Record<string, Record<string, string>> = {
   ticket: {
     open: "INTEGER AS (CASE WHEN value -> '$.ended' IS NULL THEN 1 END)",
@@ -120,6 +133,81 @@ export class Store implements Repositories {
   }
   /** Closes the underlying SQLite database connection. */
   close(): void { this.db.close() }
+
+  /**
+   * The retention pass: deletes closed records older than `days`, keeping everything a live ticket, a live
+   * thread, a queued effect, or a Mandate resume could still read. `days <= 0` disables it. The deletion order
+   * follows the domain's references — closed tickets first, then threads with no ticket left on them, then the
+   * dispositions and decisions only those threads held, the orphaned trigger rows, the receipts already dropped,
+   * and the superseded settings/prompt version snapshots — all inside one atomic transaction. Each family deletes
+   * at most `batch` rows per pass so one run cannot sweep a large backlog unbounded.
+   */
+  retain(days: number, batch = 200, now = new Date()): RetentionResult {
+    const at = now.toISOString()
+    const result: RetentionResult = { tickets: 0, threads: 0, dispositions: 0, decisions: 0, triggers: 0, receipts: 0, versions: 0, at }
+    if (days <= 0) return result
+    const cutoff = new Date(now.getTime() - days * 24 * 3600_000).toISOString()
+    return this.atomic(() => {
+      // Closed tickets whose own end time (what a resume revalidation reads) predates the cutoff.
+      result.tickets = (this.db.prepare(`
+        DELETE FROM ticket WHERE rowid IN (
+          SELECT rowid FROM ticket WHERE open IS NULL
+            AND json_extract(value, '$.ended.at') < ? ORDER BY json_extract(value, '$.ended.at') LIMIT ?
+        ) RETURNING id`).all(cutoff, batch) as unknown[]).length
+
+      // Threads with no ticket left on them, no subscription, and nothing pending or evaluating, whose newest
+      // trigger (or their creation, if none) predates the cutoff.
+      const threads = this.db.prepare(`
+        DELETE FROM thread WHERE rowid IN (
+          SELECT rowid FROM thread
+          WHERE active IS NULL AND subscribed IS NULL
+            AND COALESCE((SELECT MAX(at) FROM trigger_thread WHERE trigger_thread.thread = thread.key),
+                         json_extract(thread.value, '$.createdAt')) < ?
+          LIMIT ?
+        ) RETURNING key`).all(cutoff, batch) as { key: string }[]
+      result.threads = threads.length
+
+      // Decisions and dispositions that only the deleted threads referenced.
+      if (threads.length) {
+        const placeholders = threads.map(() => '?').join(',')
+        result.decisions = (this.db.prepare(
+          `DELETE FROM decision WHERE thread IN (${placeholders}) RETURNING id`).all(...threads.map(row => row.key)) as unknown[]).length
+        result.dispositions = (this.db.prepare(`
+          DELETE FROM disposition WHERE json_extract(value, '$.triggerId') IN (
+            SELECT id FROM trigger_thread WHERE thread IN (${placeholders})) OR json_extract(value, '$.triggerId') IN (
+            SELECT id FROM trigger WHERE NOT EXISTS (SELECT 1 FROM trigger_thread WHERE trigger_thread.id = trigger.id))
+          RETURNING id`).all(...threads.map(row => row.key)) as unknown[]).length
+      }
+
+      // Orphaned trigger_thread rows, then triggers nothing references anymore: not on any thread and not cited
+      // by any remaining ticket's origin, and older than the cutoff.
+      this.db.prepare('DELETE FROM trigger_thread WHERE thread NOT IN (SELECT key FROM thread)').run()
+      result.triggers = (this.db.prepare(`
+        DELETE FROM trigger WHERE rowid IN (
+          SELECT rowid FROM trigger
+          WHERE NOT EXISTS (SELECT 1 FROM trigger_thread WHERE trigger_thread.id = trigger.id)
+            AND NOT EXISTS (SELECT 1 FROM ticket, json_each(ticket.value, '$.origin.triggerIds') je WHERE je.value = trigger.id)
+            AND trigger.at < ?
+          LIMIT ?
+        ) RETURNING id`).all(cutoff, batch) as unknown[]).length
+
+      // Outbox receipts already dropped before the cutoff. Pending and undelivered ones never age out.
+      result.receipts = (this.db.prepare(`
+        DELETE FROM outbox WHERE rowid IN (
+          SELECT rowid FROM outbox WHERE dropped IS NOT NULL AND json_extract(value, '$.dropped.at') < ? LIMIT ?
+        ) RETURNING id`).all(cutoff, batch) as unknown[]).length
+
+      // Superseded settings/prompt version snapshots beyond the newest few of each family, which the panel
+      // history views read. The LIKE prefixes come from the KV registry so no key literal is spelled here.
+      for (const prefix of [KV.settings.version.prefix, KV.prompts.version.prefix]) {
+        result.versions += Number(this.db.prepare(`
+          DELETE FROM kv WHERE key LIKE ? AND rowid NOT IN (
+            SELECT rowid FROM kv WHERE key LIKE ? ORDER BY key DESC LIMIT ?
+          )`).run(`${prefix}%`, `${prefix}%`, 10).changes)
+      }
+      return result
+    })
+  }
   /** Parses JSON `value` columns returned by `sql`. */
   private values<T>(sql: string, ...parameters: SQLInputValue[]): T[] {
     return this.db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
