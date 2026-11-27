@@ -162,7 +162,17 @@ export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 
   const configPath = workerGitConfig(stateDir)
   const normalize = (origin: string): string => origin.replace(/^file:"?/, 'file:').replace(/"?$/, '').replaceAll('\\', '/')
   const originMatched = helpers.some(field => field.startsWith('file:') && normalize(field) === `file:${configPath.replaceAll('\\', '/')}`)
-  if (!(originMatched && helpers.includes(credentialHelper(github.cli)))) throw new SetupError('gitTooOld')
+  // The gitconfig writes the helper with the same Windows forward-slash form the helper value is read back
+  // with, so the expectation must be built from the same normalized path — comparing against the raw
+  // backslash path would fail on every Windows machine regardless of the installed git's version.
+  const expectedHelper = process.platform === 'win32'
+    ? credentialHelper(github.cli.replaceAll('\\', '/'))
+    : credentialHelper(github.cli)
+  if (!(originMatched && helpers.includes(expectedHelper))) {
+    // The values carry what git actually printed, so an operator (and the panel) can see why the wiring
+    // check failed instead of guessing whether the installed git is genuinely too old.
+    throw new SetupError('gitTooOld', { output: helpers.map(field => JSON.stringify(field)).join('\n') || '(git printed nothing)' })
+  }
 }
 
 /**
