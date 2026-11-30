@@ -11,22 +11,35 @@ const exec = promisify(execFile)
 let dir: string
 let path: string
 /**
- * A stand-in CLI. POSIX gets the shell script the suite wrote; Windows gets a `.cmd` that runs the Node
- * stand-in with the answers the caller prepared, because a batch file cannot echo JSON with quotes in it.
- * Each stand-in carries its own answers, so a file names them.
+ * The answers of a `case "$*" in … esac` body, as the table the Node stand-in reads: one entry per
+ * case pattern with the text that case echoes, plus the fallback of the `*)` branch when it exits.
  */
-const program = (file: string, body = '', answers: Record<string, string> = {}): string => {
+const answersOf = (body: string): Record<string, string> => {
+  const table: Record<string, string> = {}
+  for (const match of body.matchAll(/"([^"]*)"\)\s*(.*?);/g)) {
+    const pattern = match[1]
+    const action = match[2] ?? ''
+    if (!pattern) continue
+    const echoed = /echo\s+'([^']*)'/.exec(action)?.[1]
+    if (echoed !== undefined) table[pattern] = echoed
+    else if (/exit\s+1/.test(action)) {
+      const diagnostic = /echo\s+'([^']*)'\s*>&2/.exec(action)?.[1]
+      if (diagnostic !== undefined) table['!'] = diagnostic
+    }
+  }
+  return table
+}
+
+/**
+ * A stand-in CLI. POSIX gets the shell script the suite wrote; Windows gets a `.cmd` that runs the Node
+ * stand-in with the answers the shell script's cases would give, because a batch file cannot echo JSON
+ * with quotes in it.
+ */
+const program = (file: string, body = ''): string => {
   if (process.platform !== 'win32') { writeFileSync(file, `#!/bin/sh\n${body}\n`); chmodSync(file, 0o755); return file }
   // The answers travel in a file: a batch file cannot carry JSON with quotes in an environment variable.
-  // A body that echoes one text answers every command with it, as the shell script does; a body that writes
-  // to stderr and fails answers every command with that failure.
-  const echoed = /^\s*echo\s+["'](.*)["']\s*$/.exec(body)?.[1]?.replace(/\\"/g, '"')
-  const failed = /echo\s+'(.*)'\s*>&2;\s*exit\s+1/.exec(body)?.[1]
-  const table = Object.keys(answers).length > 0 ? answers
-    : echoed !== undefined ? { '*': echoed }
-    : failed !== undefined ? { '!': failed } : {}
   const answersFile = join(dir, `answers-${basename(file)}.json`)
-  writeFileSync(answersFile, JSON.stringify(table), 'utf8')
+  writeFileSync(answersFile, JSON.stringify(answersOf(body)), 'utf8')
   const batch = `${file}.cmd`
   writeFileSync(batch, `@echo off\r\nset "FAKE_CLI_ANSWERS_FILE=${answersFile}"\r\n"${process.execPath}" "${join(__dirname, 'fixtures', 'fake-cli.mjs')}" %*\r\n`, 'utf8')
   chmodSync(batch, 0o755)
@@ -35,25 +48,11 @@ const program = (file: string, body = '', answers: Record<string, string> = {}):
 /** The answers the Node stand-in returns, keyed by the command's arguments. */
 let cliAnswers: Record<string, string> = {}
 /** Fake gh CLI signed in as `login` with configurable push access to acme/widgets (including its former name acme/gadgets). */
-const gh = (file: string, login: string, push = true): string => {
-  const answers = {
-    'api user': JSON.stringify({ login, id: 7 }),
-    'api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}': JSON.stringify({ name: 'acme/widgets', push }),
-  }
-  cliAnswers = { ...cliAnswers, ...answers }
-  return program(file, `case "$*" in\n  "api user") echo '{"login":"${login}","id":7}' ;;\n  "api repos/acme/"*" --jq {name: .full_name, push: .permissions.push}") echo '{"name":"acme/widgets","push":${push}}' ;;\n  *) exit 1 ;;\nesac`, answers)
-}
+const gh = (file: string, login: string, push = true): string =>
+  program(file, `case "$*" in\n  "api user") echo '{"login":"${login}","id":7}' ;;\n  "api repos/acme/"*" --jq {name: .full_name, push: .permissions.push}") echo '{"name":"acme/widgets","push":${push}}' ;;\n  *) exit 1 ;;\nesac`)
 /** Fake lark-cli script body returning canned auth, strict-mode, and bot info responses. */
-const lark = (status: object, mode = 'bot', bot: object = { bot: { open_id: 'ou_bot', app_name: 'Widgets Bot' }, code: 0 }): string => {
-  const answers = {
-    'auth status': JSON.stringify(status),
-    'config strict-mode': `strict-mode: ${mode} (source: profile)`,
-    'api GET /open-apis/bot/v3/info --as bot --format ndjson': JSON.stringify(bot),
-  }
-  const body = `case "$*" in\n  "auth status") echo '${JSON.stringify(status)}' ;;\n  "config strict-mode") echo 'strict-mode: ${mode} (source: profile)' ;;\n  "api GET /open-apis/bot/v3/info --as bot --format ndjson") echo '${JSON.stringify(bot)}' ;;\nesac`
-  const file = join(dir, 'bin', 'lark-cli')
-  return program(file, body, answers)
-}
+const lark = (status: object, mode = 'bot', bot: object = { bot: { open_id: 'ou_bot', app_name: 'Widgets Bot' }, code: 0 }): string =>
+  program(join(dir, 'bin', 'lark-cli'), `case "$*" in\n  "auth status") echo '${JSON.stringify(status)}' ;;\n  "config strict-mode") echo 'strict-mode: ${mode} (source: profile)' ;;\n  "api GET /open-apis/bot/v3/info --as bot --format ndjson") echo '${JSON.stringify(bot)}' ;;\nesac`)
 const minimal = (overrides: Record<string, unknown> = {}) => ({ stateDir: join(dir, 'state'), ...overrides })
 const machine = (overrides: Partial<Machine> = {}): Machine => ({ ...machineOf(Config(minimal())), ...overrides })
 /** Runs commands like worker shells do, but locally: the stand-ins first on PATH, then the system's git. */
@@ -61,7 +60,12 @@ const probe: Probe = async argv => {
   // Windows has no `env`: an `env KEY=VALUE …` prefix carries its assignments in the child's environment.
   const windows = process.platform === 'win32'
   let command = argv
+  // The shell needs the system's own variables (SystemRoot names its DLLs); the worker environment has them.
   const env: Record<string, string> = { PATH: path, HOME: dir }
+  for (const name of ['SystemRoot', 'windir', 'COMSPEC', 'TEMP', 'TMP', 'PATHEXT']) {
+    const value = process.env[name]
+    if (value !== undefined) env[name] = value
+  }
   if (windows && argv[0] === 'env') {
     let index = 1
     for (; index < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[index]!); index++) {
@@ -70,7 +74,14 @@ const probe: Probe = async argv => {
     }
     command = argv.slice(index)
   }
-  if (windows) return (await exec(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', ...command], { env })).stdout
+  if (windows) {
+    try {
+      return (await exec(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', ...command], { env })).stdout
+    } catch (error) {
+      const failure = error as { stderr?: string; stdout?: string; message?: string }
+      throw new Error(`probe failed: ${failure.stderr ?? ''} ${failure.stdout ?? ''} ${failure.message ?? ''}`)
+    }
+  }
   return (await exec(command[0]!, command.slice(1), { env })).stdout
 }
 const setupError = (place: string, code: string, values: Record<string, unknown> = {}) => expect.objectContaining({ place, code, values: expect.objectContaining(values) })
@@ -82,7 +93,7 @@ beforeEach(async () => {
   mkdirSync(join(dir, 'bin')); mkdirSync(join(dir, 'state', 'worker-bin'), { recursive: true }); mkdirSync(join(dir, 'widgets', 'src'), { recursive: true })
   path = [join(dir, 'state-link', 'worker-bin'), `${join(dir, 'state', 'worker-bin')}/`, join(dir, 'bin'), '/usr/bin', '/bin'].join(process.platform === 'win32' ? ';' : ':')
   gh(join(dir, 'bin', 'gh'), 'Agent-Bot')
-  program(join(dir, 'bin', 'lark-cli'), lark({ appId: 'cli_bot', brand: 'lark', identities: { bot: { status: 'ready' } } }))
+  lark({ appId: 'cli_bot', brand: 'lark', identities: { bot: { status: 'ready' } } })
   // Stale worker shims with the same binary name must be skipped regardless of PATH normalization or symlinks.
   program(join(dir, 'state', 'worker-bin', 'gh'))
   symlinkSync(join(dir, 'state'), join(dir, 'state-link'))
@@ -142,13 +153,13 @@ describe('setup', () => {
     expect(await resolveFeishuBot(machine(), {}, probe, path)).toBeUndefined()
     expect(await resolveFeishuBot(machine(), { cli: 'lark-cli' }, probe, path)).toEqual({ cli: cliPath(dir, 'lark-cli'), appId: 'cli_bot', brand: 'lark', botId: 'ou_bot', name: 'Widgets Bot' })
     const refuses = async (code: string, values: Record<string, unknown> = {}) => expect(resolveFeishuBot(machine(), { cli: 'lark-cli' }, probe, path)).rejects.toEqual(setupError('feishu', code, values))
-    program(join(dir, 'bin', 'lark-cli'), lark({ identities: { bot: { status: 'ready' } } }))
+    lark({ identities: { bot: { status: 'ready' } } })
     await refuses('feishuNoApp')
-    program(join(dir, 'bin', 'lark-cli'), lark({ appId: 'cli_bot', identities: { bot: { status: 'missing' } } }))
+    lark({ appId: 'cli_bot', identities: { bot: { status: 'missing' } } })
     await refuses('feishuBotNotReady', { app: 'cli_bot', status: 'missing' })
-    program(join(dir, 'bin', 'lark-cli'), lark({ appId: 'cli_bot', identities: { bot: { status: 'ready' } } }, 'off'))
+    lark({ appId: 'cli_bot', identities: { bot: { status: 'ready' } } }, 'off')
     await refuses('feishuUserIdentity', { mode: 'off' })
-    program(join(dir, 'bin', 'lark-cli'), lark({ appId: 'cli_bot', identities: { bot: { status: 'ready' } } }, 'bot', { code: 0, data: {} }))
+    lark({ appId: 'cli_bot', identities: { bot: { status: 'ready' } } }, 'bot', { code: 0, data: {} })
     await refuses('feishuNoBot')
     program(join(dir, 'bin', 'lark-cli'), 'echo "not configured" >&2; exit 1')
     await refuses('feishuCliFailed', { output: expect.stringContaining('not configured') })
