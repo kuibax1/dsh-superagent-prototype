@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -16,16 +16,22 @@ let path: string
  */
 const answersOf = (body: string): Record<string, string> => {
   const table: Record<string, string> = {}
-  for (const match of body.matchAll(/"([^"]*)"\)\s*(.*?);/g)) {
-    const pattern = match[1]
-    const action = match[2] ?? ''
-    if (!pattern) continue
-    const echoed = /echo\s+'([^']*)'/.exec(action)?.[1]
-    if (echoed !== undefined) table[pattern] = echoed
-    else if (/exit\s+1/.test(action)) {
+  // Each branch of the case is one line: a pattern, then `)`, then the action, then `;;`.
+  for (const line of body.split('\n')) {
+    const branch = /^\s*(.*?)\)\s*(.*?)\s*;;\s*$/.exec(line)
+    if (!branch) continue
+    const pattern = branch[1]!.trim()
+    const action = branch[2] ?? ''
+    if (pattern === '*') {
       const diagnostic = /echo\s+'([^']*)'\s*>&2/.exec(action)?.[1]
       if (diagnostic !== undefined) table['!'] = diagnostic
+      continue
     }
+    const echoed = /echo\s+'([^']*)'/.exec(action)?.[1]
+    if (echoed === undefined) continue
+    // A pattern is quoted parts and `*` wildcards: "api repos/acme/"* --jq {…}
+    const parts = [...pattern.matchAll(/"([^"]*)"|(\*)/g)]
+    table[parts.map(part => part[1] !== undefined ? part[1]! : '*').join('')] = echoed
   }
   return table
 }
@@ -79,7 +85,7 @@ const probe: Probe = async argv => {
       return (await exec(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', ...command], { env })).stdout
     } catch (error) {
       const failure = error as { stderr?: string; stdout?: string; message?: string }
-      throw new Error(`probe failed: ${failure.stderr ?? ''} ${failure.stdout ?? ''} ${failure.message ?? ''}`)
+      throw new Error(`probe failed for ${command.join(' ')}: ${failure.stderr ?? ''}${failure.stdout ?? ''}${failure.message ?? ''}`)
     }
   }
   return (await exec(command[0]!, command.slice(1), { env })).stdout

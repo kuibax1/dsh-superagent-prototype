@@ -21,7 +21,6 @@ const matches = (pattern, text) => {
   const source = pattern.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')
   return new RegExp(`^${source}$`).test(text)
 }
-
 for (const [pattern, value] of Object.entries(answers)) {
   if (pattern === '*' || pattern === '!') continue
   if (matches(pattern, key)) { console.log(value); process.exit(0) }
