@@ -19,7 +19,9 @@ export const WORKER_COMMANDS: readonly string[] = ['gh', 'git', 'lark-cli']
 export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bin')
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
-const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
+/** On Windows, git paths use forward slashes so git config's value parser never mangles backslash escapes. */
+const gitQuote = (value: string): string =>
+  `"${(process.platform === 'win32' ? value.replaceAll('\\', '/') : value).replace(/[\\"]/g, char => `\\${char}`)}"`
 export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
 
 export function sameDirectory(a: string, b: string): boolean {
@@ -61,7 +63,10 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
 async function written(file: string): Promise<boolean> {
   if (!(await lstat(file)).isFile()) return false
   const head = (await readFile(file, 'utf8')).split('\n', 2)
-  return [MARKER, ...LEGACY_MARKERS].some(marker => head.includes(marker))
+  // A Windows shim carries the marker as a `rem` comment on its second line, after `@echo off`.
+  const markers = [MARKER, ...LEGACY_MARKERS]
+  return markers.some(marker => head.includes(marker))
+    || markers.some(marker => head.some(line => line.trim() === `rem ${marker.slice(2)}`))
 }
 async function own(file: string, text: string, mode = 0o644): Promise<void> {
   let foreign = false
@@ -74,7 +79,10 @@ async function own(file: string, text: string, mode = 0o644): Promise<void> {
 
 /**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
- * Each shim strips the shim directory from PATH before exec so wrapper scripts resolving `gh` or `lark-cli` by name reach the real binary.
+ * On POSIX, each shim is a `#!/bin/sh` script that strips the shim directory from PATH before exec so wrapper scripts resolving
+ * `gh` or `lark-cli` by name reach the real binary. On Windows, each shim is a `.cmd` file that calls the real binary by its
+ * full path: `cmd` resolves the shim by PATHEXT (`gh.cmd`), and the full-path call needs no PATH stripping because the real
+ * binary is never resolved by name again.
  */
 export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[]): Promise<void> {
   const { stateDir, repository, github, feishu } = deployment
@@ -84,23 +92,33 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   for (const name of before) { const file = join(dir, name); if (!await written(file)) throw new SetupError('foreignFile', { file }) }
   // Workers may be running concurrently: write each shim to a temp file and atomically rename it so no command ever resolves past the shim directory.
   const kept = new Set<string>()
+  const windows = process.platform === 'win32'
+  const ext = windows ? '.cmd' : ''
   const shim = async (name: string, body: string): Promise<void> => {
-    const temporary = join(dir, `.${name}.${process.pid}.tmp`)
-    await writeFile(temporary, `#!/bin/sh\n${MARKER}\n${body}\n`, { mode: 0o755 })
-    await rename(temporary, join(dir, name))
-    kept.add(name)
+    const file = `${name}${ext}`
+    const temporary = join(dir, `.${file}.${process.pid}.tmp`)
+    await writeFile(temporary, windows
+      ? `@echo off\r\nrem ${MARKER.slice(2)}\r\n${body.replace(/\n/g, '\r\n')}\r\n`
+      : `#!/bin/sh\n${MARKER}\n${body}\n`, { mode: 0o755 })
+    await rename(temporary, join(dir, file))
+    kept.add(file)
   }
   const withoutShims = [
     `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
     'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
   ].join('\n')
-  const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
-  const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', run(github.cli))
-  await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
+  const runPosix = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
+  const runWindows = (program: string): string => `"${program}" %*`
+  const failPosix = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
+  const failWindows = (message: string): string => `echo ${message} 1>&2\nexit /b 1`
+  await shim('gh', windows ? runWindows(github.cli) : runPosix(github.cli))
+  await shim('lark-cli', windows
+    ? (feishu ? runWindows(feishu.cli) : failWindows('lark-cli is unavailable: this installation has no Feishu bot.'))
+    : (feishu ? runPosix(feishu.cli) : failPosix('lark-cli is unavailable: this installation has no Feishu bot.')))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
-    await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
+    const body = `${name} is blocked in this installation; use gh, which acts as ${github.login}.`
+    await shim(name, windows ? failWindows(body) : failPosix(body))
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
   await own(workerGitConfig(stateDir), [
