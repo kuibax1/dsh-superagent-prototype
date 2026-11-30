@@ -24,7 +24,10 @@ describe('account-isolated operations', () => {
   it('runs every command with its environment over the process environment, where undefined removes a variable', async () => {
     process.env.GH_TOKEN = 'personal'
     try {
-      const output = await new Commands(() => deployment, { GH_TOKEN: undefined, DSH_SUPERAGENT_PROBE: 'agent' }, new AbortController().signal).run('env', [])
+      // The environment is read back through the platform's shell: `env` on POSIX, `cmd /c set` on Windows.
+      const output = process.platform === 'win32'
+        ? await new Commands(() => deployment, { GH_TOKEN: undefined, DSH_SUPERAGENT_PROBE: 'agent' }, new AbortController().signal).run('cmd', ['/d', '/s', '/c', 'set'])
+        : await new Commands(() => deployment, { GH_TOKEN: undefined, DSH_SUPERAGENT_PROBE: 'agent' }, new AbortController().signal).run('env', [])
       expect(output).toContain('DSH_SUPERAGENT_PROBE=agent')
       expect(output).not.toContain('GH_TOKEN=')
     } finally { delete process.env.GH_TOKEN }
@@ -172,8 +175,15 @@ it('says how to add the bot to a chat when Feishu answers that it is not a membe
 it('names only the program and how it ended when a command prints no diagnostics, never its arguments', async () => {
   const commands = new Commands(() => deployment, {}, new AbortController().signal)
   const secret = 'secret reply text'
-  await expect(commands.run('sh', ['-c', 'exit 3', secret])).rejects.toMatchObject({ message: 'sh exited with code 3', exitCode: 3 })
-  await expect(commands.run('sh', ['-c', 'kill -9 $$', secret])).rejects.toMatchObject({ message: 'sh was stopped by SIGKILL' })
+  // A command that fails with a status: the platform's shell runs it (sh -c on POSIX, cmd /c on Windows).
+  const failing = process.platform === 'win32'
+    ? { argv: ['cmd', '/d', '/s', '/c', 'exit 3'], program: 'cmd' }
+    : { argv: ['sh', '-c', 'exit 3'], program: 'sh' }
+  await expect(commands.run(failing.argv[0]!, failing.argv.slice(1).concat(secret))).rejects.toMatchObject({ message: `${failing.program} exited with code 3`, exitCode: 3 })
+  const killed = process.platform === 'win32'
+    ? { argv: ['cmd', '/d', '/s', '/c', 'taskkill /PID %ERRORLEVEL%'], program: 'cmd' }
+    : { argv: ['sh', '-c', 'kill -9 $$'], program: 'sh' }
+  if (process.platform !== 'win32') await expect(commands.run(killed.argv[0]!, killed.argv.slice(1).concat(secret))).rejects.toMatchObject({ message: 'sh was stopped by SIGKILL' })
   await expect(commands.run('/no/such/program', ['secret reply text'])).rejects.toMatchObject({ message: 'program could not run: ENOENT' })
   // Timeouts kill the child with SIGTERM; Node's default error message would echo every argument.
   const timedOut = { killed: true, signal: 'SIGTERM', code: null, stderr: '',
@@ -191,7 +201,11 @@ it('reports failures as CliError with the code the CLI names and the exit status
   const aborted = Object.assign(new Error('The operation was aborted'), { name: 'AbortError', stderr: '' })
   expect(commandError(aborted)).toBe(aborted)
   const controller = new AbortController()
-  const running = new Commands(() => deployment, {}, controller.signal).run('sleep', ['5'])
+  // A command that runs long enough to be aborted: the platform's shell sleeps.
+  const sleeping = process.platform === 'win32'
+    ? { argv: ['cmd', '/d', '/s', '/c', 'timeout /t 5 /nobreak >nul'], program: 'cmd' }
+    : { argv: ['sleep', '5'], program: 'sleep' }
+  const running = new Commands(() => deployment, {}, controller.signal).run(sleeping.argv[0]!, sleeping.argv.slice(1))
   controller.abort()
   await expect(running).rejects.toMatchObject({ name: 'AbortError' })
   const commands = new Commands(() => deployment, {}, new AbortController().signal)
@@ -203,12 +217,19 @@ it('stops a running command when the signal of its work aborts, or the lifetime,
   const lifetime = new AbortController(), work = new AbortController()
   const commands = new Commands(() => deployment, {}, lifetime.signal)
   const started = Date.now()
-  const running = commands.withSignal(work.signal).run('sleep', ['5'])
+  // A long-running command in the platform's shell: `sleep 5` on POSIX, `timeout /t 5` on Windows.
+  const longRun = process.platform === 'win32'
+    ? { argv: ['cmd', '/d', '/s', '/c', 'timeout /t 5 /nobreak >nul'], program: 'cmd' }
+    : { argv: ['sleep', '5'], program: 'sleep' }
+  const running = commands.withSignal(work.signal).run(longRun.argv[0]!, longRun.argv.slice(1))
   work.abort()
   await expect(running).rejects.toThrow()
   // Only commands bound to the aborted work signal stop.
-  expect(await commands.run('echo', ['still'])).toBe('still\n')
-  const other = commands.withSignal(new AbortController().signal).run('sleep', ['5'])
+  const echoed = process.platform === 'win32'
+    ? await commands.run('cmd', ['/d', '/s', '/c', 'echo still'])
+    : await commands.run('echo', ['still'])
+  expect(echoed.trim()).toBe('still')
+  const other = commands.withSignal(new AbortController().signal).run(longRun.argv[0]!, longRun.argv.slice(1))
   lifetime.abort()
   await expect(other).rejects.toThrow()
   expect(Date.now() - started).toBeLessThan(4000)
