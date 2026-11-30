@@ -61,18 +61,15 @@ const lark = (status: object, mode = 'bot', bot: object = { bot: { open_id: 'ou_
   program(join(dir, 'bin', 'lark-cli'), `case "$*" in\n  "auth status") echo '${JSON.stringify(status)}' ;;\n  "config strict-mode") echo 'strict-mode: ${mode} (source: profile)' ;;\n  "api GET /open-apis/bot/v3/info --as bot --format ndjson") echo '${JSON.stringify(bot)}' ;;\nesac`)
 const minimal = (overrides: Record<string, unknown> = {}) => ({ stateDir: join(dir, 'state'), ...overrides })
 const machine = (overrides: Partial<Machine> = {}): Machine => ({ ...machineOf(Config(minimal())), ...overrides })
+/** The deployment the probe's commands run under. */
+const deployment = () => ({ stateDir: dir, repository: 'acme/widgets', github: { cli: join(dir, 'bin', 'gh'), login: 'Agent-Bot', noreply: 'x' }, promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 20000, feishu: { cli: join(dir, 'bin', 'lark-cli'), appId: 'cli_bot', brand: 'feishu' as const, botId: 'ou_bot', name: 'B' } })
 /** Runs commands like worker shells do, but locally: the stand-ins first on PATH, then the system's git. */
 const probe: Probe = async argv => {
+  // The child keeps the process environment (the shell needs its own variables) with the worker's PATH over it.
+  const env: Record<string, string | undefined> = { ...process.env, PATH: path, HOME: dir }
   // Windows has no `env`: an `env KEY=VALUE …` prefix carries its assignments in the child's environment.
-  const windows = process.platform === 'win32'
   let command = argv
-  // The shell needs the system's own variables (SystemRoot names its DLLs); the worker environment has them.
-  const env: Record<string, string> = { PATH: path, HOME: dir }
-  for (const name of ['SystemRoot', 'windir', 'COMSPEC', 'TEMP', 'TMP', 'PATHEXT']) {
-    const value = process.env[name]
-    if (value !== undefined) env[name] = value
-  }
-  if (windows && argv[0] === 'env') {
+  if (process.platform === 'win32' && argv[0] === 'env') {
     let index = 1
     for (; index < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[index]!); index++) {
       const [key, value] = argv[index]!.split('=', 2)
@@ -80,13 +77,10 @@ const probe: Probe = async argv => {
     }
     command = argv.slice(index)
   }
-  if (windows) {
-    try {
-      return (await exec(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', ...command], { env })).stdout
-    } catch (error) {
-      const failure = error as { stderr?: string; stdout?: string; message?: string }
-      throw new Error(`probe failed for ${command.join(' ')}: ${failure.stderr ?? ''}${failure.stdout ?? ''}${failure.message ?? ''}`)
-    }
+  // The stand-in runs through the platform's shell, as the production `Commands.run` does for a `.cmd`.
+  if (process.platform === 'win32') {
+    const comspec = process.env.ComSpec ?? 'cmd.exe'
+    return (await exec(comspec, ['/d', '/s', '/c', ...command], { env })).stdout
   }
   return (await exec(command[0]!, command.slice(1), { env })).stdout
 }

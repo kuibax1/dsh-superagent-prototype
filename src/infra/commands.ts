@@ -67,7 +67,12 @@ export class Commands {
   withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
-      const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
+      // Node cannot spawn a Windows batch file directly (it refuses .cmd since Node 20 and does not walk
+      // PATHEXT), so a program that is one runs through the platform's shell.
+      const windows = process.platform === 'win32' && /\.cmd$/i.test(program)
+      const { stdout } = await exec(windows ? process.env.ComSpec ?? 'cmd.exe' : program,
+        windows ? ['/d', '/s', '/c', program, ...args] : args,
+        { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
       return stdout
     } catch (error) { throw commandError(error, program) }
