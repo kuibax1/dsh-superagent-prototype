@@ -93,8 +93,16 @@ export function webhookTrigger(message: QueueMessage, me: string): Trigger | und
 /** The description this Source publishes on a Thread: its conversation, and a link when the message carried one. */
 const threadDescription = (message: QueueMessage) => ({ label: message.conversation, facts: { conversation: { label: { zh: '对话', en: 'Conversation' }, value: message.conversation } } })
 
-/** The `hookq` program name. Not configurable: the queue has one CLI, as the deployment has one of each account. */
+/**
+ * The `hookq` program name. Not configurable through the Source's settings: the queue has one CLI, as the
+ * deployment has one of each account. On Windows, Node's spawn cannot resolve a bare `.cmd` on PATH (it does
+ * not walk PATHEXT, and spawning a `.cmd` directly is refused since Node 20), so a deployment may point
+ * `HOOKQ_SCRIPT` at the queue's script and this Source runs it through `node` instead.
+ */
 const PROGRAM = 'hookq'
+const HOOKQ_SCRIPT = process.env.HOOKQ_SCRIPT
+const runHookq = (commands: Commands, args: string[]): Promise<string> =>
+  HOOKQ_SCRIPT ? commands.run('node', [HOOKQ_SCRIPT, ...args]) : commands.run(PROGRAM, args)
 
 /**
  * Posts one outbound message, once per message id.
@@ -107,7 +115,7 @@ export async function sendWebhook(host: Pick<SourceContext, 'commands'>, message
   const { conversation, message: to } = message.channel.address
   if (!conversation || !to) throw new Error('Missing webhook reply target')
   try {
-    await host.commands.run(PROGRAM, ['reply', '--conversation', conversation, '--to', to, '--key', message.id, '--text', message.text])
+    await runHookq(host.commands, ['reply', '--conversation', conversation, '--to', to, '--key', message.id, '--text', message.text])
     return 'sent'
   } catch (error) {
     if (error instanceof CliError && error.code === 410) return 'gone'
@@ -118,7 +126,7 @@ export async function sendWebhook(host: Pick<SourceContext, 'commands'>, message
 /** Reads one page of a queue thread; the root and the replied-to message sit on its first page, as a flat thread's do. */
 export async function readThreadPage(commands: Commands, trigger: Trigger, cursor: string | undefined): Promise<ContextPart> {
   const args = ['thread', '--conversation', String(trigger.meta.conversation), '--root', String(trigger.meta.root), '--json', ...(cursor ? ['--after', cursor] : [])]
-  const page = ThreadPageSchema.parse(JSON.parse(await commands.run(PROGRAM, args)))
+  const page = ThreadPageSchema.parse(JSON.parse(await runHookq(commands, args)))
   const messages = page.items.map(item => ({
     id: item.id, from: item.sender.id, at: item.at, text: item.text,
     ...(item.sender.bot ? { bot: true as const } : {}),
@@ -189,7 +197,7 @@ export const webhookKind: SourceKind<WebhookConfig> = {
 /** One polling round: read after the cursor, take in every message, then move the cursor past them. */
 export async function pollQueue(ctx: SourceContext, signal: AbortSignal): Promise<{ read: number; unreadable: number }> {
   const after = ctx.state.get(KV.webhook.cursor) ?? 0
-  const output = await ctx.commands.withSignal(signal).run(PROGRAM, ['pull', '--after', String(after), '--json'])
+  const output = await runHookq(ctx.commands.withSignal(signal), ['pull', '--after', String(after), '--json'])
   const page = PageSchema.parse(JSON.parse(output))
   let unreadable = 0
   for (const item of page.items) {
