@@ -39,7 +39,8 @@ const trace = (text) => { try { appendFileSync(join(dir, 'trace.log'), text + '\
 trace(`start mode=${mode} argv=${JSON.stringify(process.argv)} dir=${dir}`)
 process.on('exit', code => trace(`exit ${code}`))
 
-stderr('[event] ready')
+// The `never` mode stands for a CLI that never becomes ready: it stays up without announcing itself.
+if (mode !== 'never') stderr('[event] ready')
 if (mode === 'warn') stderr('WARN the connection was reset')
 if (mode === 'flaky' && n <= 1) process.exit(1)
 if (mode === 'events' || mode === 'late') {

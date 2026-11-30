@@ -1076,7 +1076,7 @@ describe('feishu event consumer', () => {
   const runs = () => existsSync(join(dir, 'runs')) ? Number(readFileSync(join(dir, 'runs'), 'utf8')) : 0
   const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
   /** The Feishu Source's context, on a fresh Store whose Feishu Source is on, with `cli` as the bot CLI. */
-  function consumerSource(path: string, config: Record<string, unknown> = { chats: [] }) {
+  function consumerSource(path: string, config: Record<string, unknown> = { chats: [{ chatId: 'oc_group', listen: 'mentions' }] }) {
     const store = new Store(join(dir, 'db.sqlite'))
     opened.push(store)
     store.saveSettings(SettingsSchema.parse({ sources: { feishu: { enabled: true, config } } }))
@@ -1162,12 +1162,15 @@ describe('feishu event consumer', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const { ctx, health, store } = consumerSource(cli('never'))
     running = runFeishu(ctx, controller.signal)
-    await vi.waitFor(() => expect(runs()).toBe(1), until)
+    // The consumer is started once; the wait is short so the 45-second timeout is not reached while waiting.
+    await vi.waitFor(() => expect(runs()).toBeGreaterThanOrEqual(1), { timeout: 2_000 })
+    expect(runs()).toBe(1)
     const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'))
     await vi.advanceTimersByTimeAsync(45_000)
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'error',
       detail: expect.stringContaining('did not become ready within 45 seconds') }), until)
-    expect(alive(pid)).toBe(false)
+    // The tree is killed by a real `taskkill` process, which takes a moment to end the CLI.
+    await vi.waitFor(() => expect(alive(pid)).toBe(false), until)
     controller.abort(); await running; store.close()
   }, 20_000)
   it('reports a warning the consumer prints as an error', async () => {

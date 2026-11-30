@@ -79,7 +79,17 @@ async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
       LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
   const stdout = createInterface({ input: child.stdout }); const stderr = createInterface({ input: child.stderr })
   let chain = Promise.resolve(); let diagnostic = ''; let ready = false
-  const stop = (): void => { child.stdin.end(); child.kill('SIGTERM') }
+  // Windows has no SIGTERM for a process tree: `child.kill` ends the shell, not the CLI it started, which
+  // would leave the consumer running. `taskkill /T` ends the tree.
+  const stop = (): void => {
+    child.stdin.end()
+    if (process.platform === 'win32') {
+      spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', 'taskkill', '/PID', String(child.pid), '/T', '/F'],
+        { stdio: 'ignore', windowsHide: true })
+      return
+    }
+    child.kill('SIGTERM')
+  }
   signal.addEventListener('abort', stop, { once: true })
   const timeout = setTimeout(() => { diagnostic = 'Feishu event consumer did not become ready within 45 seconds'; stop() }, 45_000)
   stderr.on('line', (line: string) => {
