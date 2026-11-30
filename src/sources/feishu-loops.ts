@@ -68,7 +68,13 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
 export const consumerRetry = (previous: number | undefined, ranMs: number): number =>
   previous === undefined || ranMs >= 60_000 ? 1000 : Math.min(previous * 2, 60_000)
 async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
-  const child = spawn(bot(ctx).cli, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'],
+  const cli = bot(ctx).cli
+  // Node cannot spawn a Windows batch file directly (it refuses .cmd since Node 20 and does not walk
+  // PATHEXT), so a CLI that is one runs through the platform's shell.
+  const windows = process.platform === 'win32' && /\.cmd$/i.test(cli)
+  const child = spawn(windows ? process.env.ComSpec ?? 'cmd.exe' : cli,
+    windows ? ['/d', '/s', '/c', cli, 'event', 'consume', 'im.message.receive_v1', '--as', 'bot']
+      : ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'],
     { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
       LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
   const stdout = createInterface({ input: child.stdout }); const stderr = createInterface({ input: child.stderr })

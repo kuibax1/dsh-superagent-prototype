@@ -1048,7 +1048,8 @@ describe('feishu event consumer', () => {
    */
   function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'events' | 'late'): string {
     const path = join(dir, 'lark-bot')
-    writeFileSync(path, `#!/bin/sh
+    if (process.platform !== 'win32') {
+      writeFileSync(path, `#!/bin/sh
   [ "$1" = event ] || { echo '{"ok":true,"data":{}}'; exit 0; }
   n=$(cat '${dir}/runs' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${dir}/runs'; echo $$ > '${dir}/pid'
   case ${mode} in
@@ -1060,7 +1061,14 @@ describe('feishu event consumer', () => {
     late) echo '[event] ready' >&2; sleep 1; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
   esac
   `, { mode: 0o755 })
-    return path
+      return path
+    }
+    // Windows: a .cmd shim calls the Node stand-in, which behaves the same way.
+    const script = join(dir, 'fake-feishu-cli.mjs')
+    writeFileSync(script, readFileSync(join(__dirname, 'fixtures', 'fake-feishu-cli.mjs'), 'utf8'))
+    const batch = `${path}.cmd`
+    writeFileSync(batch, `@echo off\r\nset "FAKE_CLI_MODE=${mode}"\r\nset "FAKE_CLI_DIR=${dir}"\r\n"${process.execPath}" "${script}" %*\r\n`, 'utf8')
+    return batch
   }
   const runs = () => existsSync(join(dir, 'runs')) ? Number(readFileSync(join(dir, 'runs'), 'utf8')) : 0
   const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
