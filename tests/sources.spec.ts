@@ -1039,6 +1039,9 @@ describe('feishu event consumer', () => {
     controller.abort()
     await running
     vi.useRealTimers()
+    // The suite spies on the shared Commands prototype; restoring it keeps the spies of another file
+    // in the same worker from seeing this one's stand-ins.
+    vi.restoreAllMocks()
     for (const store of opened.splice(0)) { try { store.close() } catch { /* already closed by the test */ } }
     rmSync(dir, { recursive: true, force: true })
   })
