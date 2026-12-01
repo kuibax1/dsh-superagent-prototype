@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Config, executable, machineOf, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
 import { gitEnv } from './fixtures/git.ts'
+import { Commands } from '../src/infra/commands.ts'
 
 const exec = promisify(execFile)
 let dir: string
@@ -16,18 +17,28 @@ let path: string
  */
 const answersOf = (body: string): Record<string, string> => {
   const table: Record<string, string> = {}
-  // Each branch of the case is one line: a pattern, then `)`, then the action, then `;;`.
+  // A body that is one command answers every command with it: `echo '{}'` prints it, `echo '…' >&2; exit 1`
+  // fails with that diagnostic.
+  const single = body.trim()
+  if (single && !single.includes('\n')) {
+    const diagnostic = /echo\s+(['"])([\s\S]*?)\1\s*>&2/.exec(single)
+    if (diagnostic) { table['!'] = diagnostic[2]!; return table }
+    const echoed = /echo\s+(['"])([\s\S]*?)\1/.exec(single)
+    if (echoed) { table['*'] = echoed[2]!; return table }
+    return table
+  }
+  // Otherwise each branch of the case is one line: a pattern, then `)`, then the action, then `;;`.
   for (const line of body.split('\n')) {
     const branch = /^\s*(.*?)\)\s*(.*?)\s*;;\s*$/.exec(line)
     if (!branch) continue
     const pattern = branch[1]!.trim()
     const action = branch[2] ?? ''
     if (pattern === '*') {
-      const diagnostic = /echo\s+'([^']*)'\s*>&2/.exec(action)?.[1]
+      const diagnostic = /echo\s+(['"])([\s\S]*?)\1\s*>&2/.exec(action)?.[2]
       if (diagnostic !== undefined) table['!'] = diagnostic
       continue
     }
-    const echoed = /echo\s+'([^']*)'/.exec(action)?.[1]
+    const echoed = /echo\s+(['"])([\s\S]*?)\1/.exec(action)?.[2]
     if (echoed === undefined) continue
     // A pattern is quoted parts and `*` wildcards: "api repos/acme/"* --jq {…}
     const parts = [...pattern.matchAll(/"([^"]*)"|(\*)/g)]
@@ -44,7 +55,9 @@ const answersOf = (body: string): Record<string, string> => {
 const program = (file: string, body = ''): string => {
   if (process.platform !== 'win32') { writeFileSync(file, `#!/bin/sh\n${body}\n`); chmodSync(file, 0o755); return file }
   // The answers travel in a file: a batch file cannot carry JSON with quotes in an environment variable.
-  const answersFile = join(dir, `answers-${basename(file)}.json`)
+  // The file is named after the stand-in's full path: two stand-ins may share a base name (the worker-bin
+  // directory holds a stale one), and each carries its own answers.
+  const answersFile = join(dir, `answers-${basename(file)}-${hashOf(file)}.json`)
   writeFileSync(answersFile, JSON.stringify(answersOf(body)), 'utf8')
   const batch = `${file}.cmd`
   writeFileSync(batch, `@echo off\r\nset "FAKE_CLI_ANSWERS_FILE=${answersFile}"\r\n"${process.execPath}" "${join(__dirname, 'fixtures', 'fake-cli.mjs')}" %*\r\n`, 'utf8')
@@ -65,28 +78,26 @@ const machine = (overrides: Partial<Machine> = {}): Machine => ({ ...machineOf(C
 const deployment = () => ({ stateDir: dir, repository: 'acme/widgets', github: { cli: join(dir, 'bin', 'gh'), login: 'Agent-Bot', noreply: 'x' }, promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 20000, feishu: { cli: join(dir, 'bin', 'lark-cli'), appId: 'cli_bot', brand: 'feishu' as const, botId: 'ou_bot', name: 'B' } })
 /** Runs commands like worker shells do, but locally: the stand-ins first on PATH, then the system's git. */
 const probe: Probe = async argv => {
-  // The child keeps the process environment (the shell needs its own variables) with the worker's PATH over it.
-  const env: Record<string, string | undefined> = { ...process.env, PATH: path, HOME: dir }
+  // The probe runs the stand-in through the production `Commands.run`, which spawns a `.cmd` through the
+  // platform's shell and keeps the process environment with the worker's PATH over it.
+  const environment: Record<string, string | undefined> = { PATH: path, HOME: dir }
   // Windows has no `env`: an `env KEY=VALUE …` prefix carries its assignments in the child's environment.
-  let command = argv
+  let index = 0
   if (process.platform === 'win32' && argv[0] === 'env') {
-    let index = 1
+    index = 1
     for (; index < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[index]!); index++) {
       const [key, value] = argv[index]!.split('=', 2)
-      if (key) env[key] = value ?? ''
+      if (key) environment[key] = value ?? ''
     }
-    command = argv.slice(index)
   }
-  // The stand-in runs through the platform's shell, as the production `Commands.run` does for a `.cmd`.
-  if (process.platform === 'win32') {
-    const comspec = process.env.ComSpec ?? 'cmd.exe'
-    return (await exec(comspec, ['/d', '/s', '/c', ...command], { env })).stdout
-  }
-  return (await exec(command[0]!, command.slice(1), { env })).stdout
+  const commands = new Commands(() => ({ ...machine(), ...deployment() } as never), environment, new AbortController().signal)
+  return commands.run(argv[index]!, argv.slice(index + 1))
 }
 const setupError = (place: string, code: string, values: Record<string, unknown> = {}) => expect.objectContaining({ place, code, values: expect.objectContaining(values) })
 /** The path of a stand-in CLI, which carries the platform's extension on Windows. */
 const cliPath = (dir: string, name: string) => join(dir, 'bin', process.platform === 'win32' ? `${name}.cmd` : name)
+/** A short, stable name for a path, so two stand-ins that share a base name get different answer files. */
+const hashOf = (text: string): string => [...text].reduce((sum, char) => (sum * 31 + char.charCodeAt(0)) | 0, 0).toString(36)
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'deployment-'))

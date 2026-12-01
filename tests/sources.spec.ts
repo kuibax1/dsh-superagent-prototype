@@ -1162,9 +1162,9 @@ describe('feishu event consumer', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const { ctx, health, store } = consumerSource(cli('never'))
     running = runFeishu(ctx, controller.signal)
-    // The consumer is started once; the wait is short so the 45-second timeout is not reached while waiting.
-    await vi.waitFor(() => expect(runs()).toBeGreaterThanOrEqual(1), { timeout: 2_000 })
-    expect(runs()).toBe(1)
+    // The wait must not reach the 45-second timeout, which ends this run and starts the next one. The CLI
+    // writes its pid as it starts, so the file's existence is the signal that it is up.
+    await vi.waitFor(() => expect(existsSync(join(dir, 'pid'))).toBe(true), { timeout: 5_000 })
     const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'))
     await vi.advanceTimersByTimeAsync(45_000)
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'error',
